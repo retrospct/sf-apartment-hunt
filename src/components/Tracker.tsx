@@ -2,30 +2,38 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AddListing } from "./AddListing";
+import { CallList } from "./CallList";
 import { ImportPanel } from "./ImportPanel";
 import { ListingDetail } from "./ListingDetail";
-import { Sidebar } from "./Sidebar";
-import { type BoardDTO, type ListingDTO, imageUrl, patchListing } from "./types";
+import { type CallRef, ListingCard, ListingRow } from "./ListingCard";
+import { CriteriaEditor, Overview, maxRentOf, readCriteria } from "./Overview";
+import { Tasks } from "./Tasks";
+import type { BoardDTO, ListingDTO } from "./types";
+import { Section, Status, fitScore, isActive } from "./ui";
 
 type Conn = "connecting" | "live" | "reconnecting";
-type View = "active" | "pinned" | "all" | "removed";
+type Sort = "fit" | "rent" | "tour" | "changed";
 
-const CLOSED = new Set(["passed", "gone"]);
-const money = (n: number | null) => (n === null ? "—" : `$${n.toLocaleString()}`);
-const chip = (label: string, v: string | null) =>
-  v && v !== "unknown" ? <span className={`chip ${v === "no" || v === "none" ? "chip-no" : ""}`}>{label}: {v}</span> : null;
+const SORTS: { value: Sort; label: string }[] = [
+  { value: "fit", label: "Best fit" },
+  { value: "rent", label: "Rent" },
+  { value: "tour", label: "Tour date" },
+  { value: "changed", label: "Recently changed" },
+];
 
 export function Tracker({ initial, initialBoard }: { initial: ListingDTO[]; initialBoard: BoardDTO }) {
   const [listings, setListings] = useState(initial);
   const [board, setBoard] = useState(initialBoard);
+  const [removed, setRemoved] = useState<ListingDTO[]>([]);
   const [conn, setConn] = useState<Conn>("connecting");
   const [flash, setFlash] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
-  const [view, setView] = useState<View>("active");
-  const [status, setStatus] = useState("");
+  const [filter, setFilter] = useState("active");
+  const [view, setView] = useState<"cards" | "list">("cards");
+  const [sort, setSort] = useState<Sort>("fit");
+  const [pinOpen, setPinOpen] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
   const [panel, setPanel] = useState<"import" | "add" | null>(null);
-  const [removed, setRemoved] = useState<ListingDTO[]>([]);
   const timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
   const refetch = useCallback(async (what: "listings" | "board") => {
@@ -34,9 +42,7 @@ export function Tracker({ initial, initialBoard }: { initial: ListingDTO[]; init
       if (res.ok) setBoard(await res.json());
       return;
     }
-    const [active, gone] = await Promise.all(
-      ["/api/listings", "/api/listings/removed"].map((u) => fetch(u, { cache: "no-store" })),
-    );
+    const [active, gone] = await Promise.all(["/api/listings", "/api/listings/removed"].map((u) => fetch(u, { cache: "no-store" })));
     if (active.ok) setListings(await active.json());
     if (gone.ok) setRemoved(await gone.json());
   }, []);
@@ -61,22 +67,45 @@ export function Tracker({ initial, initialBoard }: { initial: ListingDTO[]; init
       const { table, id } = JSON.parse((e as MessageEvent<string>).data) as { table: string; id: string };
       if (table !== "listings") return debounced("board");
       setFlash((s) => new Set(s).add(id));
-      setTimeout(() => setFlash((s) => {
-        const n = new Set(s);
-        n.delete(id);
-        return n;
-      }), 2500);
+      setTimeout(
+        () =>
+          setFlash((s) => {
+            const n = new Set(s);
+            n.delete(id);
+            return n;
+          }),
+        2500,
+      );
       debounced("listings");
     });
     return () => es.close();
   }, [debounced]);
 
-  const statusLabel = useMemo(() => new Map(board.statuses.map((s) => [s.id, s.label])), [board.statuses]);
-  const visible = useMemo(() => {
+  const criteria = useMemo(() => readCriteria(board.settings.criteria), [board.settings.criteria]);
+  const maxRent = maxRentOf(criteria);
+
+  const callFor = useMemo(() => {
+    const m = new Map<string, CallRef>();
+    for (const c of board.calls) {
+      if (c.done) continue;
+      for (const e of c.entries) if (e.listingId && !m.has(e.listingId)) m.set(e.listingId, { label: c.callLabel ?? "–", who: c.who, updatedAt: c.updatedAt });
+    }
+    return m;
+  }, [board.calls]);
+
+  const counts = useMemo(() => {
+    const c: Record<string, number> = {};
+    for (const l of listings) c[l.status ?? ""] = (c[l.status ?? ""] ?? 0) + 1;
+    return c;
+  }, [listings]);
+  const pinned = listings.filter((l) => l.pinned);
+
+  const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return (view === "removed" ? removed : listings)
-      .filter((l) => (view === "pinned" ? l.pinned : view === "active" ? !CLOSED.has(l.status ?? "") : true))
-      .filter((l) => !status || l.status === status)
+    const rows = (filter === "removed" ? removed : listings)
+      .filter((l) =>
+        filter === "all" || filter === "removed" ? true : filter === "active" ? isActive(l) : filter === "pinned" ? l.pinned : l.status === filter,
+      )
       .filter(
         (l) =>
           !q ||
@@ -84,146 +113,138 @@ export function Tracker({ initial, initialBoard }: { initial: ListingDTO[]; init
             .join(" ")
             .toLowerCase()
             .includes(q),
-      )
-      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || (b.rating ?? 0) - (a.rating ?? 0) || (a.rent ?? 1e9) - (b.rent ?? 1e9));
-  }, [listings, removed, query, view, status]);
+      );
+    const byRent = (a: ListingDTO, b: ListingDTO) => (a.rent ?? 1e9) - (b.rent ?? 1e9);
+    switch (sort) {
+      case "fit":
+        return rows.sort((a, b) => fitScore(b, maxRent) - fitScore(a, maxRent) || byRent(a, b));
+      case "rent":
+        return rows.sort(byRent);
+      case "tour":
+        return rows.sort((a, b) => (a.tourAt ?? "9").localeCompare(b.tourAt ?? "9"));
+      case "changed":
+        return rows.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      default: {
+        const never: never = sort;
+        return never;
+      }
+    }
+  }, [listings, removed, query, filter, sort, maxRent]);
 
-  const now = () => new Date().toISOString();
+  const chip = (key: string, label: string) => (
+    <button key={key} type="button" className={`chip ${filter === key ? "on" : ""}`} aria-pressed={filter === key} onClick={() => setFilter(key)}>
+      {label}
+    </button>
+  );
 
   return (
-    <div className="layout">
-      <main>
-        <header className="top">
-          <div>
-            <h1>SF Apartment Hunt</h1>
-            <span className={`conn conn-${conn}`}>{conn === "live" ? "● Live" : conn === "connecting" ? "Connecting…" : "Reconnecting…"}</span>
-            <span className="muted"> {listings.length} listings</span>
-          </div>
-          <div className="actions">
-            <button onClick={() => setPanel(panel === "add" ? null : "add")}>+ Add listing</button>
-            <button onClick={() => setPanel(panel === "import" ? null : "import")}>Import CSV</button>
-            <a className="button" href="/api/export">Export CSV</a>
-          </div>
-        </header>
+    <div className="page">
+      <h1 className="page-title">SF Apartment Hunt</h1>
+      <p className="page-summary">San Francisco · Fall 2026 move. Every listing from the scans, what&apos;s still live, and what each one needs from you next.</p>
+      <div className="page-toolbar">
+        <Status tone={conn === "live" ? "success" : conn === "connecting" ? "neutral" : "warning"}>
+          {conn === "live" ? "Live" : conn === "connecting" ? "Connecting…" : "Reconnecting…"}
+        </Status>
+        <span className="small">{listings.length} listings · edits save for everyone instantly</span>
+        <span className="spacer" />
+        <button type="button" className="btn" aria-pressed={panel === "add"} onClick={() => setPanel(panel === "add" ? null : "add")}>+ Add listing</button>
+        <button type="button" className="btn" aria-pressed={panel === "import"} onClick={() => setPanel(panel === "import" ? null : "import")}>Import CSV</button>
+        <a className="btn" href="/api/export">Export CSV</a>
+      </div>
 
-        {panel === "import" && <ImportPanel onDone={() => setPanel(null)} />}
-        {panel === "add" && <AddListing onDone={() => setPanel(null)} />}
+      {panel === "import" && <ImportPanel onDone={() => setPanel(null)} />}
+      {panel === "add" && <AddListing onDone={() => setPanel(null)} />}
 
-        <div className="filters">
-          <div className="seg">
-            {(["active", "pinned", "all", "removed"] as const).map((v) => (
-              <button key={v} className={view === v ? "" : "ghost"} onClick={() => setView(v)}>
-                {v === "active" ? "Active" : v === "pinned" ? "Pinned" : v === "all" ? "All" : `Removed (${removed.length})`}
+      <Overview listings={listings} removedCount={removed.length} statuses={board.statuses} criteria={criteria} />
+
+      <div className="folds">
+        <CriteriaEditor criteria={criteria} />
+        <CallList board={board} listings={listings} onSelect={setSelected} />
+        <Tasks tasks={board.tasks} />
+      </div>
+
+      <Section heading="Tracker">
+        <div className="stack-14">
+          <div className="chips">
+            {chip("active", `Active ${listings.filter(isActive).length}`)}
+            {chip("all", `All ${listings.length}`)}
+            {board.statuses.map((s) => chip(s.id, `${s.label} ${counts[s.id] ?? 0}`))}
+            {chip("pinned", `📌 Pinned ${pinned.length}`)}
+            {chip("removed", `Removed ${removed.length}`)}
+          </div>
+
+          {pinned.length ? (
+            <div className="tray">
+              <button type="button" className="small" aria-expanded={pinOpen} onClick={() => setPinOpen(!pinOpen)}>
+                {pinOpen ? "▾" : "▸"} 📌 Pinned ({pinned.length}) <span className="ink-3" style={{ fontWeight: 400 }}>{pinOpen ? "hide" : "show"}</span>
               </button>
-            ))}
-          </div>
-          <input placeholder="Search title, neighborhood, notes, contact…" value={query} onChange={(e) => setQuery(e.target.value)} />
-          <select value={status} onChange={(e) => setStatus(e.target.value)}>
-            <option value="">Any status</option>
-            {board.statuses.map((s) => (
-              <option key={s.id} value={s.id}>{s.label}</option>
-            ))}
-          </select>
-        </div>
-
-        <table>
-          <thead>
-            <tr>
-              <th />
-              <th />
-              <th>Listing</th>
-              <th className="num">Rent</th>
-              <th className="num">Bd/Ba</th>
-              <th className="num">Sq ft</th>
-              <th>Available</th>
-              <th>Status</th>
-              <th>Rating</th>
-              <th>Next action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((l) => {
-              const thumb = imageUrl(l.thumb);
-              return (
-                <tr key={l.id} className={flash.has(l.id) ? "flash" : undefined} onClick={() => setSelected(l.id)}>
-                  <td onClick={(e) => e.stopPropagation()}>
-                    <button
-                      className={`star ${l.pinned ? "on" : ""}`}
-                      title={l.pinned ? "Unpin" : "Pin"}
-                      onClick={() => void patchListing(l.id, l.pinned ? { pinned: "false", pinnedAt: "" } : { pinned: "true", pinnedAt: now() })}
-                    >
-                      ★
-                    </button>
-                  </td>
-                  <td>{thumb && <img className="thumb" src={thumb} alt="" loading="lazy" />}</td>
-                  <td className="title">
-                    {l.url ? (
-                      <a href={l.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
-                        {l.title ?? l.url}
-                      </a>
-                    ) : (
-                      l.title
-                    )}
-                    <div className="muted">
-                      {l.neighborhood} · {l.id}
-                      {l.replied && <span className="replied"> · replied: {l.replied}</span>}
-                    </div>
-                    <div>
-                      {chip("Dogs", l.dogs)}
-                      {chip("DW", l.dishwasher)}
-                      {chip("W/D", l.wd)}
-                      {l.wholeUnit === "no" && <span className="chip chip-no">Room</span>}
-                    </div>
-                    {l.flag && <div className="flagline">⚠ {l.flag}</div>}
-                  </td>
-                  <td className="num">{money(l.rent)}</td>
-                  <td className="num">{l.beds || "—"}/{l.baths ?? "—"}</td>
-                  <td className="num">{l.sqft ?? "—"}</td>
-                  <td>{l.available}</td>
-                  <td onClick={(e) => e.stopPropagation()}>
-                    <select
-                      value={l.status ?? ""}
-                      onChange={(e) => void patchListing(l.id, { status: e.target.value, statusAt: now() })}
-                    >
-                      <option value="">—</option>
-                      {board.statuses.map((s) => (
-                        <option key={s.id} value={s.id}>{s.label}</option>
-                      ))}
-                      {l.status && !statusLabel.has(l.status) && <option value={l.status}>{l.status}</option>}
-                    </select>
-                  </td>
-                  <td onClick={(e) => e.stopPropagation()} className="rating">
-                    {[1, 2, 3, 4, 5].map((n) => (
+              {pinOpen && (
+                <div className="chips">
+                  {pinned.map((l) => (
+                    <span key={l.id} className="chip removable">
+                      <button type="button" className="title-link" style={{ fontWeight: 400 }} onClick={() => setSelected(l.id)}>
+                        {l.title} · ${l.rent?.toLocaleString() ?? "—"}
+                      </button>
                       <button
-                        key={n}
-                        className={`dot ${l.rating !== null && n <= l.rating ? "on" : ""}`}
-                        title={`Rate ${n}`}
-                        onClick={() => void patchListing(l.id, { rating: l.rating === n ? "" : String(n) })}
-                      />
-                    ))}
-                  </td>
-                  <td className="notes">{l.nextAction}</td>
-                </tr>
-              );
-            })}
-            {visible.length === 0 && (
-              <tr>
-                <td colSpan={10} className="muted empty">Nothing here. Try another view, or import a CSV.</td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </main>
+                        type="button"
+                        className="x"
+                        aria-label={`Unpin ${l.title}`}
+                        onClick={() => void fetch(`/api/listings/${l.id}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ pinned: "false", pinnedAt: "" }) })}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="small">Pinning keeps a listing handy; pinned listings collect here.</div>
+          )}
 
-      <Sidebar board={board} listings={listings} onSelect={setSelected} />
+          <div className="controls">
+            <div className="segmented" role="group">
+              {(["cards", "list"] as const).map((v) => (
+                <button key={v} type="button" aria-pressed={view === v} onClick={() => setView(v)}>
+                  <span>{v === "cards" ? "Cards" : "List"}</span>
+                </button>
+              ))}
+            </div>
+            <label className="field">
+              <span>Sort</span>
+              <select className="select" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
+                {SORTS.map((s) => (
+                  <option key={s.value} value={s.value}>{s.label}</option>
+                ))}
+              </select>
+            </label>
+            <label className="field search">
+              <span>Search</span>
+              <input className="input" placeholder="Title, neighborhood, notes, contact…" value={query} onChange={(e) => setQuery(e.target.value)} />
+            </label>
+          </div>
+
+          {shown.length === 0 ? (
+            <div className="small">Nothing here. Try another filter, or import a CSV.</div>
+          ) : view === "cards" ? (
+            <div className="listing-grid">
+              {shown.map((l) => (
+                <ListingCard key={l.id} listing={l} statuses={board.statuses} maxRent={maxRent} call={callFor.get(l.id)} flash={flash.has(l.id)} onOpen={() => setSelected(l.id)} />
+              ))}
+            </div>
+          ) : (
+            <div className="list">
+              {shown.map((l) => (
+                <ListingRow key={l.id} listing={l} statuses={board.statuses} call={callFor.get(l.id)} flash={flash.has(l.id)} onOpen={() => setSelected(l.id)} />
+              ))}
+            </div>
+          )}
+          <p className="text">Status, pin, rating, and note changes save right away and show up in every open tab. Open a listing for every field and its full history.</p>
+        </div>
+      </Section>
 
       {selected && (
-        <ListingDetail
-          key={selected}
-          id={selected}
-          listing={[...listings, ...removed].find((l) => l.id === selected)}
-          onClose={() => setSelected(null)}
-        />
+        <ListingDetail key={selected} id={selected} listing={[...listings, ...removed].find((l) => l.id === selected)} onClose={() => setSelected(null)} />
       )}
     </div>
   );

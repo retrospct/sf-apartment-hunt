@@ -25,22 +25,22 @@ export function AddListing({ onDone }: { onDone: () => void }) {
     <section className="panel">
       <div className="panel-head">
         <h2>Add listing</h2>
-        <button className="ghost" onClick={onDone}>Close</button>
+        <button type="button" className="btn" onClick={onDone}>Close</button>
       </div>
-      <p className="muted">
+      <p className="small">
         A link or title is required. If it matches an existing listing, that listing is updated instead. Open the listing
         afterwards to fill in the rest.
       </p>
-      <form className="grid" onSubmit={submit}>
+      <form className="form-grid" onSubmit={submit}>
         {QUICK_FIELDS.map((f) => (
-          <label key={f}>
-            {FIELDS[f].label}
-            <input value={values[f] ?? ""} onChange={(e) => setValues({ ...values, [f]: e.target.value })} />
+          <label key={f} className="field">
+            <span>{FIELDS[f].label}</span>
+            <input className="input" value={values[f] ?? ""} onChange={(e) => setValues({ ...values, [f]: e.target.value })} />
           </label>
         ))}
-        <div className="actions">
-          <button type="submit">Save</button>
-          {error && <span className="bad">{error}</span>}
+        <div className="row wide">
+          <button type="submit" className="btn primary">Save</button>
+          {error && <span className="bad small">{error}</span>}
         </div>
       </form>
     </section>

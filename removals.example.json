@@ -1,0 +1,10 @@
+[
+  {
+    "title": "123 Example St #1",
+    "reason": "Matched by normalized title when there is no link."
+  },
+  {
+    "url": "https://example.com/listing/456",
+    "reason": "Matched by canonical URL."
+  }
+]

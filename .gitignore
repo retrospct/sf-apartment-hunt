@@ -1,0 +1,16 @@
+node_modules
+.next
+.env
+.env.*
+!.env.example
+.vercel
+*.tsbuildinfo
+next-env.d.ts
+
+# Apartment data never lives in this public repo; the seed reads it from DATA_DIR.
+data/
+seed/
+*.csv
+listings*.json
+removals.json
+!removals.example.json
